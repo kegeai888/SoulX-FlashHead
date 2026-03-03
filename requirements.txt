@@ -17,6 +17,6 @@ pyloudnorm
 decord
 xformers==0.0.31
 librosa
-mediapipe==0.10.9
+mediapipe
 flask
-nvidia-nccl-cu12==2.27.3
+nvidia-nccl-cu12

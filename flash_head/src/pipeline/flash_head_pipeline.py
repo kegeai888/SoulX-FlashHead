@@ -63,6 +63,7 @@ class FlashHeadPipeline:
         use_usp=False,
         num_timesteps=1000,
         use_timestep_transform=True,
+        performance_mode="aggressive",  # "stable" / "aggressive" / "extreme"
     ):
         r"""
         Initializes the image-to-video generation model components.
@@ -73,6 +74,8 @@ class FlashHeadPipeline:
                 Path to directory containing wav2vec checkpoints
             use_usp (`bool`, *optional*, defaults to False):
                 Enable distribution strategy of USP.
+            performance_mode (`str`, *optional*, defaults to "aggressive"):
+                Performance mode: "stable" (safe), "aggressive" (speed), "extreme" (max speed)
         """
         self.param_dtype = param_dtype
         self.device = device
@@ -80,6 +83,22 @@ class FlashHeadPipeline:
         self.use_usp = use_usp and dist.is_initialized()
         self.model_type = model_type
         self.use_ltx = model_type == "lite"
+        self.performance_mode = performance_mode
+
+        # 内核加速开关（根据性能档位）
+        if performance_mode == "extreme":
+            torch.backends.cudnn.benchmark = True
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            if self.rank == 0:
+                logger.info("[PERF] Extreme mode: cudnn.benchmark=True, TF32=True")
+        elif performance_mode == "aggressive":
+            torch.backends.cudnn.benchmark = True
+            if self.rank == 0:
+                logger.info("[PERF] Aggressive mode: cudnn.benchmark=True")
+        else:
+            if self.rank == 0:
+                logger.info("[PERF] Stable mode: default backend settings")
 
         if self.use_ltx:
             model_dir = os.path.join(checkpoint_dir, "Model_Lite")
@@ -128,6 +147,8 @@ class FlashHeadPipeline:
 
         if COMPILE_MODEL:
             self.model = torch.compile(self.model)
+            if self.rank == 0:
+                logger.info("[PERF] Model compiled with torch.compile")
         if COMPILE_VAE:
             if self.use_ltx:
                 self.vae.model.encode = torch.compile(self.vae.model.encode)
@@ -135,10 +156,39 @@ class FlashHeadPipeline:
             else:
                 self.vae.encode = torch.compile(self.vae.encode)
                 self.vae.decode = torch.compile(self.vae.decode)
+            if self.rank == 0:
+                logger.info("[PERF] VAE compiled with torch.compile")
+
+        # 检测并显示注意力后端
+        if self.rank == 0:
+            attention_backend = self._detect_attention_backend()
+            logger.info(f"[PERF] Attention backend: {attention_backend}")
 
         self.audio_encoder = Wav2Vec2Model.from_pretrained(wav2vec_dir, local_files_only=True).to(self.device)
         self.audio_encoder.feature_extractor._freeze_parameters()
         self.wav2vec_feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(wav2vec_dir, local_files_only=True)
+
+    def _detect_attention_backend(self):
+        """检测当前使用的注意力后端"""
+        try:
+            import sageattention
+            return "SageAttention (fastest)"
+        except ImportError:
+            pass
+
+        try:
+            from flash_attn import flash_attn_func
+            if hasattr(flash_attn_func, '__version__'):
+                version = flash_attn_func.__version__
+                if version.startswith('3'):
+                    return "Flash Attention 3"
+                else:
+                    return "Flash Attention 2"
+            return "Flash Attention"
+        except ImportError:
+            pass
+
+        return "PyTorch SDPA (fallback)"
 
     @torch.no_grad()
     def prepare_params(self,

@@ -3,8 +3,8 @@ motion_frames_latent_num: 2
 tgt_fps: 25
 sample_rate: 16000
 sample_shift: 5
-color_correction_strength: 1.0
-cached_audio_duration: 8
+color_correction_strength: 0.6  # 平衡质量与速度（0.0=关闭，1.0=完全校正）
+cached_audio_duration: 4  # 速度优先：降低缓存时长
 num_heads: 12
 height: 512
 width: 512

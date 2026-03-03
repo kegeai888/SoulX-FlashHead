@@ -80,6 +80,17 @@ def _parse_args():
         type=bool,
         default=False,
         help="Enable face detection and crop for condition image")
+    parser.add_argument(
+        "--sample_steps",
+        type=int,
+        default=None,
+        help="Sampling steps (2: aggressive, 4: stable)")
+    parser.add_argument(
+        "--performance_mode",
+        type=str,
+        default="aggressive",
+        choices=['stable', 'aggressive', 'extreme'],
+        help="Performance mode: stable/aggressive/extreme")
     args = parser.parse_args()
     args = parser.parse_args()
 
@@ -107,7 +118,29 @@ def generate(args):
     world_size = int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))
 
-    pipeline = get_pipeline(world_size=world_size, ckpt_dir=args.ckpt_dir, wav2vec_dir=args.wav2vec_dir, model_type=args.model_type)
+    # 基线统计：重置显存计数器
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+        torch.cuda.synchronize()
+
+    total_start = time.time()
+
+    # 多卡模式检测
+    performance_mode = getattr(args, 'performance_mode', 'aggressive')
+    sample_steps = getattr(args, 'sample_steps', None)
+
+    pipeline = get_pipeline(
+        world_size=world_size,
+        ckpt_dir=args.ckpt_dir,
+        wav2vec_dir=args.wav2vec_dir,
+        model_type=args.model_type,
+        sample_steps=sample_steps,
+        performance_mode=performance_mode
+    )
+
+    if rank == 0 and world_size > 1:
+        logger.info(f"[MULTI-GPU] Using {world_size} GPUs with USP parallel")
+
     get_base_data(pipeline, cond_image_path_or_dir=args.cond_image_dir if args.cond_image_dir is not None else args.cond_image, base_seed=args.base_seed, use_face_crop=args.use_face_crop)
     infer_params = get_infer_params()
 
@@ -122,11 +155,22 @@ def generate(args):
 
     if rank == 0:
         logger.info("Data preparation done. Start to generate video...")
+        logger.info(f"[BASELINE] Audio duration: {len(human_speech_array_all)/sample_rate:.2f}s, Expected chunks: {(len(human_speech_array_all)//(slice_len * sample_rate // tgt_fps))}")
 
     generated_list = []
+    audio_embed_time = 0.0
+    denoise_decode_time = 0.0
+
     if args.audio_encode_mode == 'once':
         # encode audio together
+        torch.cuda.synchronize()
+        audio_start = time.time()
         audio_embedding_all = get_audio_embedding(pipeline, human_speech_array_all)
+        torch.cuda.synchronize()
+        audio_embed_time = time.time() - audio_start
+        if rank == 0:
+            logger.info(f"[BASELINE] Audio embed (once): {audio_embed_time:.3f}s")
+
         audio_embedding_chunks_list = [audio_embedding_all[:, i * slice_len: i * slice_len + frame_num].contiguous() for i in range((audio_embedding_all.shape[1]-frame_num) // slice_len)]
         for chunk_idx, audio_embedding_chunk in enumerate(audio_embedding_chunks_list):
             torch.cuda.synchronize()
@@ -137,8 +181,10 @@ def generate(args):
 
             torch.cuda.synchronize()
             end_time = time.time()
+            chunk_time = end_time - start_time
+            denoise_decode_time += chunk_time
             if rank == 0:
-                logger.info(f"Generate video chunk-{chunk_idx} done, cost time: {(end_time - start_time):.3f}s")
+                logger.info(f"[BASELINE] Chunk-{chunk_idx} denoise+decode: {chunk_time:.3f}s")
 
             generated_list.append(video.cpu())
 
@@ -159,31 +205,55 @@ def generate(args):
             # streaming encode audio chunks
             audio_dq.extend(human_speech_array.tolist())
             audio_array = np.array(audio_dq)
+            torch.cuda.synchronize()
+            audio_start = time.time()
             audio_embedding = get_audio_embedding(pipeline, audio_array, audio_start_idx, audio_end_idx)
+            torch.cuda.synchronize()
+            audio_embed_time += time.time() - audio_start
 
             # inference
+            denoise_start = time.time()
             video = run_pipeline(pipeline, audio_embedding)
+            torch.cuda.synchronize()
+            denoise_decode_time += time.time() - denoise_start
 
             torch.cuda.synchronize()
             end_time = time.time()
             if rank == 0:
-                logger.info(f"Generate video chunk-{chunk_idx} done, cost time: {(end_time - start_time):.3f}s")
+                logger.info(f"[BASELINE] Chunk-{chunk_idx} total: {(end_time - start_time):.3f}s (audio_embed: {time.time() - audio_start:.3f}s, denoise+decode: {time.time() - denoise_start:.3f}s)")
 
             generated_list.append(video.cpu())
 
 
     if rank == 0:
-        if args.save_file is None:
-            output_dir = 'sample_results'
-            if not os.path.exists(output_dir):
-                os.makedirs(output_dir)
-            timestamp = datetime.now().strftime("%Y%m%d-%H:%M:%S-%f")[:-3]
-            filename = f"res_{timestamp}.mp4"
-            filepath = os.path.join(output_dir, filename)
-            args.save_file = filepath
+        output_dir = 'outputs'
+        if not os.path.exists(output_dir):
+            os.makedirs(output_dir)
+        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        filename = f"outputs_{timestamp}.mp4"
+        filepath = os.path.join(output_dir, filename)
+        args.save_file = filepath
 
+        torch.cuda.synchronize()
+        save_start = time.time()
         save_video(generated_list, args.save_file, args.audio_path, fps=tgt_fps)
+        torch.cuda.synchronize()
+        save_time = time.time() - save_start
+
+        total_time = time.time() - total_start
+
         logger.info(f"Saving generated video to {args.save_file}")
+        logger.info("=" * 60)
+        logger.info("[BASELINE] Performance Summary:")
+        logger.info(f"  Total time: {total_time:.3f}s")
+        logger.info(f"  Audio embed: {audio_embed_time:.3f}s ({audio_embed_time/total_time*100:.1f}%)")
+        logger.info(f"  Denoise+Decode: {denoise_decode_time:.3f}s ({denoise_decode_time/total_time*100:.1f}%)")
+        logger.info(f"  Save video: {save_time:.3f}s ({save_time/total_time*100:.1f}%)")
+        if torch.cuda.is_available():
+            max_allocated = torch.cuda.max_memory_allocated() / 1024**3
+            max_reserved = torch.cuda.max_memory_reserved() / 1024**3
+            logger.info(f"  GPU Memory: allocated={max_allocated:.2f}GB, reserved={max_reserved:.2f}GB")
+        logger.info("=" * 60)
         logger.info("Finished.")
 
     if world_size > 1:

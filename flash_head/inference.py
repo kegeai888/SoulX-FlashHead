@@ -10,30 +10,61 @@ from flash_head.src.distributed.usp_device import get_device, get_parallel_degre
 with open("flash_head/configs/infer_params.yaml", "r") as f:
     infer_params = yaml.safe_load(f)
 
-def get_pipeline(world_size, ckpt_dir, model_type, wav2vec_dir):
+def get_pipeline(world_size, ckpt_dir, model_type, wav2vec_dir, sample_steps=None, performance_mode="aggressive"):
     global infer_params
     ulysses_degree, ring_degree = get_parallel_degree(world_size, infer_params['num_heads'])
     device = get_device(ulysses_degree, ring_degree)
     logger.info(f"ulysses_degree: {ulysses_degree}, ring_degree: {ring_degree}, device: {device}")
 
-    pipeline = FlashHeadPipeline(
-        checkpoint_dir=ckpt_dir,
-        model_type=model_type,
-        wav2vec_dir=wav2vec_dir,
-        device=device,
-        use_usp=(world_size > 1),
-    )
+    # 性能档位映射
+    if performance_mode == "extreme":
+        param_dtype = torch.float16  # fp16 更激进
+    else:
+        param_dtype = torch.bfloat16  # bf16 更稳定
+
+    try:
+        pipeline = FlashHeadPipeline(
+            checkpoint_dir=ckpt_dir,
+            model_type=model_type,
+            wav2vec_dir=wav2vec_dir,
+            device=device,
+            param_dtype=param_dtype,
+            use_usp=(world_size > 1),
+            performance_mode=performance_mode,
+        )
+    except RuntimeError as e:
+        if "out of memory" in str(e).lower() and performance_mode == "extreme":
+            logger.warning(f"[OOM] Extreme mode OOM, fallback to aggressive mode")
+            torch.cuda.empty_cache()
+            param_dtype = torch.bfloat16
+            performance_mode = "aggressive"
+            pipeline = FlashHeadPipeline(
+                checkpoint_dir=ckpt_dir,
+                model_type=model_type,
+                wav2vec_dir=wav2vec_dir,
+                device=device,
+                param_dtype=param_dtype,
+                use_usp=(world_size > 1),
+                performance_mode=performance_mode,
+            )
+        else:
+            raise
 
     # compute motion_frames_num
     motion_frames_latent_num = infer_params['motion_frames_latent_num']
     motion_frames_num = (motion_frames_latent_num - 1) * pipeline.config.vae_stride[0] + 1
     infer_params['motion_frames_num'] = motion_frames_num
 
-    # TODO: move to args
-    if model_type == "pretrained":
+    # 可配置 sample_steps（速度档位）
+    if sample_steps is not None:
+        infer_params['sample_steps'] = sample_steps
+    elif model_type == "pretrained":
         infer_params['sample_steps'] = 20
     else:
-        infer_params['sample_steps'] = 4
+        infer_params['sample_steps'] = 4  # 默认稳健档（原2改为4）
+
+    logger.info(f"[CONFIG] sample_steps={infer_params['sample_steps']}, color_correction={infer_params['color_correction_strength']}, cached_audio_duration={infer_params['cached_audio_duration']}")
+    logger.info(f"[CONFIG] performance_mode={performance_mode}, dtype={param_dtype}")
     return pipeline
 
 def get_base_data(pipeline, cond_image_path_or_dir, base_seed, use_face_crop):
