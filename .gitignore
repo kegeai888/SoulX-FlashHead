@@ -6,5 +6,9 @@ assets/
 examples/
 sample_results/
 models/
-tools/.ipynb_checkpoints/
+tools/
+.ipynb_checkpoints/
 outputs/
+CLAUDE.md
+todo.md
+cc.sh
